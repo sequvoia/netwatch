@@ -38,10 +38,18 @@ from analyzer import (BeaconDetector, DnsCache, GeoResolver, PacketFactory,
 from capture import (check_capture, default_iface, find_gateway, list_interfaces,
                      resolve_mac, save_pcap, set_promisc, sniffer_alive,
                      start_sniffer, stop_sniffer)
-from charts import (BG, BG2, DIM, PALETTE, RX_COLOR, TX_COLOR, TEXT,
-                    BarChart, DonutChart, TimeSeriesChart, human_size)
+from charts import (BarChart, ConnectionMap, DonutChart, HeatmapChart,
+                    TimeSeriesChart, human_size)
 from devices import DeviceInterceptor, DeviceTable, NetworkScanner, subnet_targets
 from stats import StatsAggregator
+import charts
+import theme
+from ioc import IocDB
+from chains import DnsCache as ChainDnsCache
+import ja3 as ja3mod
+from arpwatch import ArpWatcher
+from pcap import PcapRecorder, read_pcap
+import report as reportmod
 
 import psutil
 
@@ -49,6 +57,27 @@ IS_WINDOWS = platform.system() == "Windows"
 GRID = "#262a33"
 WARN = "#e57373"
 OK = "#81c784"
+
+# цвета живут в theme.P — стартуем с тёмной, при переключении темы
+# _toggle_theme пишет свежие значения прямо в globals() этого модуля
+BG = theme.P["bg"]
+BG2 = theme.P["bg2"]
+DIM = theme.P["dim"]
+TEXT = theme.P["text"]
+PALETTE = list(theme.P["palette"])
+RX_COLOR = theme.P["rx"]
+TX_COLOR = theme.P["tx"]
+
+
+def _fmt_dur(sec: float) -> str:
+    sec = int(sec)
+    if sec < 60:
+        return f"{sec} с"
+    if sec < 3600:
+        return f"{sec // 60} мин"
+    if sec < 86400:
+        return f"{sec // 3600} ч {sec % 3600 // 60} мин"
+    return f"{sec // 86400} дн"
 
 
 def is_admin() -> bool:
@@ -98,6 +127,21 @@ class NetWatch(tk.Tk):
         self.dns_cache = DnsCache(reverse=True)
         self.geo = GeoResolver(enable=not args.no_geo)
 
+        # --- аналитика нового уровня
+        self.chain_cache = ChainDnsCache()          # DNS → IP для цепочек
+        self.ioc_db = IocDB(enabled=True)           # abuse.ch в фоне
+        self.arp_watcher = ArpWatcher()             # защита от ARP-спуфинга
+        self.recorder = PcapRecorder(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures"),
+            prefix="netwatch", max_mb=100, max_files=10)
+        self.ja3_counts: dict = {}                  # ja3 -> встреч
+        self.sni_counts: dict = {}                  # sni -> соединений
+        self.sni_ip: dict = {}                      # sni -> первый ip
+        self.ioc_counts: dict = {}                  # ip -> {n, feeds, host, last}
+        self.hourly: dict = {}                      # хост -> [24] байт по часам
+        self._last_new_refresh = 0.0
+        self.night_var = tk.BooleanVar(value=False)
+
         self._port_proc: dict = {}
         self._port_proc_map: dict = {}
         self._proc_thread: threading.Thread = None
@@ -141,21 +185,22 @@ class NetWatch(tk.Tk):
         style.configure(".", background=BG, foreground=TEXT,
                         fieldbackground=BG2, bordercolor=GRID,
                         lightcolor=BG2, darkcolor=BG, troughcolor=BG2,
-                        selectbackground="#2f6fb0", selectforeground="#ffffff",
+                        selectbackground=theme.P["select"],
+                        selectforeground="#ffffff",
                         font=("Segoe UI", 9))
         style.configure("TNotebook", background=BG, borderwidth=0)
         style.configure("TNotebook.Tab", background=BG2, foreground=TEXT,
                         padding=(16, 8))
         style.map("TNotebook.Tab",
-                  background=[("selected", "#2a2f3a")],
+                  background=[("selected", theme.P["btn_active"])],
                   foreground=[("selected", "#ffffff")])
         style.configure("Treeview", background=BG2, fieldbackground=BG2,
                         foreground=TEXT, rowheight=23, borderwidth=0)
-        style.configure("Treeview.Heading", background="#222630",
+        style.configure("Treeview.Heading", background=theme.P["heading"],
                         foreground=TEXT, font=("Segoe UI", 9, "bold"))
-        style.map("Treeview", background=[("selected", "#2f6fb0")])
+        style.map("Treeview", background=[("selected", theme.P["select"])])
         style.configure("TButton", background=BG2, foreground=TEXT, padding=(12, 5))
-        style.map("TButton", background=[("active", "#2a2f3a")])
+        style.map("TButton", background=[("active", theme.P["btn_active"])])
         style.configure("TEntry", fieldbackground=BG2, foreground=TEXT,
                         insertcolor=TEXT)
         style.configure("TCombobox", fieldbackground=BG2, foreground=TEXT,
@@ -165,7 +210,40 @@ class NetWatch(tk.Tk):
         style.configure("TCheckbutton", background=BG, foreground=TEXT)
         self.option_add("*TCombobox*Listbox.background", BG2)
         self.option_add("*TCombobox*Listbox.foreground", TEXT)
-        self.option_add("*TCombobox*Listbox.selectBackground", "#2f6fb0")
+        self.option_add("*TCombobox*Listbox.selectBackground", theme.P["select"])
+
+    # ---------------------------------------------------------- тема: переключение
+
+    def toggle_theme(self):
+        """День ↔ ночь: палитра, ttk-стили, все виджеты, все графики."""
+        target = "night" if theme.ACTIVE == "dark" else "dark"
+        old = theme.set_theme(target)
+        self.night_var.set(target == "night")
+
+        # свежие цвета в globals() этого модуля — на них смотрят
+        # все функции при следующем обращении к BG/TEXT/...
+        g = globals()
+        for name, key in (("BG", "bg"), ("BG2", "bg2"), ("GRID", "grid"),
+                          ("TEXT", "text"), ("DIM", "dim"),
+                          ("RX_COLOR", "rx"), ("TX_COLOR", "tx"),
+                          ("WARN", "warn"), ("OK", "ok")):
+            g[name] = theme.P[key]
+        g["PALETTE"] = list(theme.P["palette"])
+
+        theme.remap(self, old, theme.P)   # перекраска созданных виджетов
+        charts.sync_theme()               # цвета графиков
+        self._theme()                     # ttk-стили
+        # форсируем перерисовку видимых графиков и вкладок
+        self.after(50, self._force_redraw)
+
+    def _force_redraw(self):
+        try:
+            if hasattr(self, "chart_ts"):
+                self._refresh_stats()
+            if hasattr(self, "map_chart"):
+                self._refresh_map()
+        except Exception:
+            pass
 
     def _btn(self, parent, text, cmd, color="#2a2f3a", **kw):
         return tk.Button(parent, text=text, command=cmd, bg=color, fg=TEXT,
@@ -189,8 +267,22 @@ class NetWatch(tk.Tk):
         m_file.add_command(label="Экспорт CSV...", command=self.export_csv)
         m_file.add_command(label="Экспорт JSON...", command=self.export_json)
         m_file.add_separator()
+        m_file.add_command(label="Открыть PCAP/PCAPNG...", command=self.open_pcap_dialog)
+        m_file.add_command(label="Запись с ротацией ⏺",
+                           command=self.toggle_recording)
+        m_file.add_separator()
+        m_file.add_command(label="Отчёт HTML...", command=self.export_report_html)
+        m_file.add_command(label="Отчёт PDF...", command=self.export_report_pdf)
+        m_file.add_separator()
         m_file.add_command(label="Выход", command=self.on_close)
         mb.add_cascade(label="Файл", menu=m_file)
+
+        m_view = tk.Menu(mb, tearoff=0, bg=BG2, fg=TEXT,
+                         activebackground="#2f6fb0", activeforeground="#fff")
+        m_view.add_checkbutton(label="Ночная тема",
+                               variable=self.night_var,
+                               command=self.toggle_theme)
+        mb.add_cascade(label="Вид", menu=m_view)
 
         m_net = tk.Menu(mb, tearoff=0, bg=BG2, fg=TEXT,
                         activebackground="#2f6fb0", activeforeground="#fff")
@@ -198,6 +290,11 @@ class NetWatch(tk.Tk):
                           command=lambda: self._refresh_interfaces())
         m_net.add_command(label="Сканировать сеть", command=self.start_scan)
         m_net.add_command(label="Остановить скан", command=self.scanner.stop)
+        m_net.add_separator()
+        m_net.add_command(label="Обновить IOC-фиды",
+                          command=lambda: self.ioc_db.refresh(
+                              on_done=lambda: self.status.config(
+                                  text="IOC-фиды обновлены")))
         m_net.add_separator()
         m_net.add_command(label="Захват localhost",
                           command=lambda: self._quick_start(kind="loopback"))
@@ -269,6 +366,10 @@ class NetWatch(tk.Tk):
 
         self.pause_btn = self._btn(bar, "⏸ Пауза", self.toggle_pause)
         self.pause_btn.pack(side="left", padx=(12, 2))
+
+        self.rec_btn = self._btn(bar, "⏺ запись", self.toggle_recording,
+                                 color="#4d1f4d")
+        self.rec_btn.pack(side="left", padx=(8, 2))
 
         self.autoscroll_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(bar, text="автопрокрутка",
@@ -343,16 +444,26 @@ class NetWatch(tk.Tk):
 
         self.tab_live = self._build_live_tab()
         self.tab_conn = self._build_conn_tab()
+        self.tab_map = self._build_map_tab()
         self.tab_dev = self._build_dev_tab()
         self.tab_local = self._build_local_tab()
         self.tab_hidden = self._build_hidden_tab()
+        self.tab_analytics = self._build_analytics_tab()
+        self.tab_ioc = self._build_ioc_tab()
+        self.tab_arp = self._build_arp_tab()
+        self.tab_pcap = self._build_pcap_tab()
         self.tab_stats = self._build_stats_tab()
 
         self.nb.add(self.tab_live, text="  📡 Живой поток  ")
         self.nb.add(self.tab_conn, text="  🔗 Соединения  ")
+        self.nb.add(self.tab_map, text="  🗺 Карта  ")
         self.nb.add(self.tab_dev, text="  📶 Устройства wifi  ")
         self.nb.add(self.tab_local, text="  🖥 Локалхост  ")
         self.nb.add(self.tab_hidden, text="  🔍 Скрытые пакеты  ")
+        self.nb.add(self.tab_analytics, text="  📈 Аналитика  ")
+        self.nb.add(self.tab_ioc, text="  🛡 IOC  ")
+        self.nb.add(self.tab_arp, text="  ⚓ ARP-защита  ")
+        self.nb.add(self.tab_pcap, text="  📁 Pcap  ")
         self.nb.add(self.tab_stats, text="  📊 Статистика  ")
 
     def _tab_visible(self, widget) -> bool:
@@ -1023,6 +1134,306 @@ class NetWatch(tk.Tk):
         wrap.pack(fill="both", expand=True, padx=6, pady=(0, 6))
         return f
 
+    # ---------------------------------------------------------- карта
+
+    def _build_map_tab(self):
+        f = tk.Frame(self.nb, bg=BG)
+        self.map_chart = ConnectionMap(f, on_pick=self._map_pick)
+        self.map_chart.pack(fill="both", expand=True, padx=6, pady=6)
+        return f
+
+    def _map_pick(self, node_id: str):
+        """Клик по узлу карты — прыжок в живой поток с фильтром."""
+        if not node_id:
+            return
+        self.search_var.set(node_id)
+        self.nb.select(self.tab_live)
+
+    def _refresh_map(self):
+        now = time.time()
+        top = sorted(self.connections.items(),
+                     key=lambda kv: kv[1]["bytes"], reverse=True)[:48]
+        nodes = [{"id": "self", "label": self.current_iface.get("ip", "ты"),
+                  "bytes": sum(c["bytes"] for _, c in top) or 1,
+                  "kind": "self", "first": 0}]
+        edges = []
+        for ip, c in top:
+            kind = "normal"
+            if ip in self.ioc_counts:
+                kind = "ioc"
+            elif now - c["first"] < 60:
+                kind = "new"
+            name = self.dns_cache.resolve(ip) or ip
+            nodes.append({"id": ip, "label": name, "bytes": c["bytes"],
+                          "kind": kind, "first": c["first"]})
+            edges.append((ip, c["bytes"], "ioc" if kind == "ioc" else "normal"))
+        self.map_chart.set_map(self.current_iface.get("ip", ""), nodes, edges)
+
+    # ---------------------------------------------------------- аналитика
+
+    def _build_analytics_tab(self):
+        f = tk.Frame(self.nb, bg=BG)
+        bar = tk.Frame(f, bg=BG)
+        bar.pack(fill="x", padx=6, pady=(6, 0))
+        self._lbl(bar, "SNI/домены · JA3-отпечатки · цепочки DNS → IP → SNI",
+                  bg=BG, fg=DIM).pack(side="left")
+        self._btn(bar, "⟳ Очистить", self._clear_analytics).pack(side="right")
+
+        paned = ttk.PanedWindow(f, orient=tk.HORIZONTAL)
+        paned.pack(fill="both", expand=True, padx=6, pady=6)
+
+        p1 = tk.Frame(paned, bg=BG)
+        self._lbl(p1, "топ SNI", bg=BG, fg=DIM,
+                  font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        w1, self.sni_tree = self._make_tree(
+            p1, ("domain", "count"), (340, 90), height=20)
+        w1.pack(fill="both", expand=True)
+        paned.add(p1, weight=1)
+
+        p2 = tk.Frame(paned, bg=BG)
+        self._lbl(p2, "JA3 (клиент)", bg=BG, fg=DIM,
+                  font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        w2, self.ja3_tree = self._make_tree(
+            p2, ("ja3", "count"), (340, 90), height=20)
+        w2.pack(fill="both", expand=True)
+        paned.add(p2, weight=1)
+
+        p3 = tk.Frame(paned, bg=BG)
+        self._lbl(p3, "цепочки", bg=BG, fg=DIM,
+                  font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        w3, self.chain_tree = self._make_tree(
+            p3, ("dns", "ip", "sni", "count"), (220, 150, 240, 70), height=20)
+        w3.pack(fill="both", expand=True)
+        paned.add(p3, weight=1)
+
+        # заголовок первого дерева — после создания (порядок pack)
+        return f
+
+    def _clear_analytics(self):
+        self.sni_counts.clear()
+        self.ja3_counts.clear()
+        self.sni_ip.clear()
+        for t in (self.sni_tree, self.ja3_tree, self.chain_tree):
+            t.delete(*t.get_children())
+
+    def _refresh_analytics(self):
+        # SNI
+        self.sni_tree.delete(*self.sni_tree.get_children())
+        for host, n in sorted(self.sni_counts.items(),
+                              key=lambda kv: kv[1], reverse=True)[:100]:
+            self.sni_tree.insert("", "end", values=(host, n))
+        # JA3
+        self.ja3_tree.delete(*self.ja3_tree.get_children())
+        for h, n in sorted(self.ja3_counts.items(),
+                           key=lambda kv: kv[1], reverse=True)[:100]:
+            self.ja3_tree.insert("", "end", values=(h, n))
+        # цепочки: домен -> ip -> sni
+        self.chain_tree.delete(*self.chain_tree.get_children())
+        rows = []
+        for sni, n in self.sni_counts.items():
+            ip = self.sni_ip.get(sni, "")
+            dns = self.chain_cache.resolve(ip) if ip else None
+            rows.append((dns or "—", ip or "—", sni, n))
+        rows.sort(key=lambda r: r[3], reverse=True)
+        for r in rows[:100]:
+            self.chain_tree.insert("", "end", values=r)
+
+    # ---------------------------------------------------------- IOC
+
+    def _build_ioc_tab(self):
+        f = tk.Frame(self.nb, bg=BG)
+        bar = tk.Frame(f, bg=BG)
+        bar.pack(fill="x", padx=6, pady=(6, 0))
+        self._btn(bar, "⟳ Обновить фиды",
+                  lambda: self.ioc_db.refresh(
+                      on_done=lambda: self._refresh_ioc(force=True))
+                  ).pack(side="left")
+        self.ioc_status_lbl = self._lbl(bar, "фиды: …", bg=BG, fg=DIM)
+        self.ioc_status_lbl.pack(side="left", padx=14)
+        self._lbl(bar, "источник: abuse.ch (feodo, sslbl, threatfox, urlhaus)",
+                  bg=BG, fg=DIM).pack(side="right")
+
+        cols = ("ip", "feeds", "domain", "packets", "last")
+        widths = (160, 200, 260, 90, 100)
+        wrap, self.ioc_tree = self._make_tree(f, cols, widths, height=20)
+        wrap.pack(fill="both", expand=True, padx=6, pady=6)
+        return f
+
+    def _refresh_ioc(self, force: bool = False):
+        self.ioc_status_lbl.config(text=self.ioc_db.summary())
+        if not force and time.time() - getattr(self, "_last_ioc_draw", 0) < 2:
+            return
+        self._last_ioc_draw = time.time()
+        self.ioc_tree.delete(*self.ioc_tree.get_children())
+        for ip, ic in sorted(self.ioc_counts.items(),
+                             key=lambda kv: kv[1]["n"], reverse=True)[:300]:
+            self.ioc_tree.insert("", "end", values=(
+                ip, ",".join(sorted(ic["feeds"])), ic.get("host", "—"),
+                ic["n"],
+                datetime.fromtimestamp(ic.get("last", 0)).strftime("%H:%M:%S")))
+
+    # ---------------------------------------------------------- ARP-защита
+
+    def _build_arp_tab(self):
+        f = tk.Frame(self.nb, bg=BG)
+        bar = tk.Frame(f, bg=BG)
+        bar.pack(fill="x", padx=6, pady=(6, 0))
+        self.arp_gw_lbl = self._lbl(bar, "шлюз: неизвестен", bg=BG, fg=DIM)
+        self.arp_gw_lbl.pack(side="left")
+        self.gw_mac_var = tk.StringVar()
+        gw_entry = tk.Entry(bar, textvariable=self.gw_mac_var, width=18,
+                            bg=BG2, fg=TEXT, insertbackground=TEXT,
+                            relief="flat", highlightthickness=1,
+                            highlightbackground=GRID)
+        gw_entry.pack(side="left", padx=8, ipady=3)
+        self._btn(bar, "Запомнить MAC шлюза",
+                  lambda: self._confirm_gateway()).pack(side="left", padx=2)
+        self._btn(bar, "⟳ Очистить",
+                  lambda: self.arp_tree.delete(*self.arp_tree.get_children())
+                  ).pack(side="right")
+        self._lbl(bar, "детект: смена MAC шлюза, конфликт MAC за IP, "
+                       "unsolicited-реплай, ARP-свип",
+                  bg=BG, fg=DIM).pack(side="right", padx=12)
+
+        cols = ("time", "level", "kind", "event")
+        widths = (96, 80, 130, 760)
+        wrap, self.arp_tree = self._make_tree(f, cols, widths, height=20)
+        wrap.pack(fill="both", expand=True, padx=6, pady=6)
+        self.arp_tree.tag_configure("crit", foreground="#ff5252")
+        self.arp_tree.tag_configure("warn", foreground="#ffb74d")
+        self.arp_tree.tag_configure("info", foreground="#4fc3f7")
+        return f
+
+    def _confirm_gateway(self):
+        mac = self.gw_mac_var.get().strip().lower()
+        if not mac:
+            mac = self.arp_watcher.gateway_mac
+        if not mac:
+            messagebox.showinfo("netwatch", "MAC пока неизвестен — "
+                                            "дождись ARP-трафика шлюза")
+            return
+        self.arp_watcher.mark_gateway(mac)
+        if self.devices.gw_ip:
+            self.devices.set_gateway(self.devices.gw_ip, mac)
+        self.status.config(text=f"MAC шлюза подтверждён: {mac}")
+
+    def _refresh_arp(self):
+        aw = self.arp_watcher
+        gw_ip = aw.gateway_ip or self.devices.gw_ip
+        gw_mac = aw.gateway_mac or self.devices.gw_mac
+        self.arp_gw_lbl.config(
+            text=f"шлюз: {gw_ip or '—'}  mac: {gw_mac or '—'}")
+        if not self.gw_mac_var.get() and gw_mac:
+            self.gw_mac_var.set(gw_mac)
+        # добираем события — в дереве держим последние 300
+        have = self.arp_tree.get_children()
+        events = aw.events
+        if len(have) != len(events):
+            self.arp_tree.delete(*self.arp_tree.get_children())
+            for ev in events[-300:]:
+                self.arp_tree.insert(
+                    "", "end", values=(
+                        datetime.fromtimestamp(ev.ts).strftime("%H:%M:%S"),
+                        ev.severity.upper(), ev.kind, ev.message),
+                    tags=(ev.severity,))
+
+    # ---------------------------------------------------------- pcap
+
+    def _build_pcap_tab(self):
+        f = tk.Frame(self.nb, bg=BG)
+        bar = tk.Frame(f, bg=BG)
+        bar.pack(fill="x", padx=6, pady=(6, 0))
+        self._btn(bar, "📂 Открыть файл...", self.open_pcap_dialog
+                  ).pack(side="left")
+        self._btn(bar, "⟳ Список записей", self._refresh_pcap_list
+                  ).pack(side="left", padx=6)
+        self.pcap_info = self._lbl(bar, "", bg=BG, fg=DIM)
+        self.pcap_info.pack(side="right")
+
+        self.pcap_progress = ttk.Progressbar(f, mode="determinate", length=200)
+        self.pcap_progress.pack(fill="x", padx=6, pady=(4, 0))
+
+        paned = ttk.PanedWindow(f, orient=tk.VERTICAL)
+        paned.pack(fill="both", expand=True, padx=6, pady=6)
+
+        top = tk.Frame(paned, bg=BG)
+        w, self.pcap_files_tree = self._make_tree(
+            top, ("file", "size", "modified"), (420, 110, 180), height=8)
+        w.pack(fill="both", expand=True)
+        self.pcap_files_tree.bind("<Double-1>", self._pcap_file_double)
+
+        bottom = tk.Frame(paned, bg=BG)
+        w2, self.pcap_tree = self._make_tree(
+            bottom, ("time", "src", "dst", "proto", "dport", "len",
+                     "sni", "info"),
+            (96, 150, 150, 66, 66, 70, 220, 380), height=14)
+        w2.pack(fill="both", expand=True)
+
+        paned.add(top, weight=1)
+        paned.add(bottom, weight=3)
+        self.after(300, self._refresh_pcap_list)
+        return f
+
+    def _refresh_pcap_list(self):
+        self.pcap_files_tree.delete(*self.pcap_files_tree.get_children())
+        for path, size, mtime in self.recorder.list_files():
+            self.pcap_files_tree.insert("", "end", values=(
+                os.path.basename(path), human_size(size),
+                datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")))
+
+    def _pcap_file_double(self, _event):
+        sel = self.pcap_files_tree.selection()
+        if not sel:
+            return
+        name = self.pcap_files_tree.item(sel[0], "values")[0]
+        self._load_pcap(os.path.join(self.recorder.out_dir, name))
+
+    def open_pcap_dialog(self):
+        path = filedialog.askopenfilename(
+            title="Открыть PCAP",
+            filetypes=[("pcap", "*.pcap *.pcapng"), ("все", "*.*")])
+        if path:
+            self._load_pcap(path)
+
+    def _load_pcap(self, path: str):
+        """Чтение файла в фоне с прогрессом, разбор в дерево."""
+        self.pcap_info.config(text=f"читаю {os.path.basename(path)}...")
+        self.pcap_progress.configure(mode="indeterminate")
+        self.pcap_progress.start(12)
+        self.nb.select(self.tab_pcap)
+
+        def work():
+            try:
+                infos = read_pcap(path)
+            except Exception as e:
+                self.after(0, lambda: self._pcap_done(str(e), []))
+                return
+            self.after(0, lambda: self._pcap_done("", infos))
+
+        threading.Thread(target=work, daemon=True, name="pcap-read").start()
+
+    def _pcap_done(self, err: str, infos):
+        self.pcap_progress.stop()
+        self.pcap_progress.configure(mode="determinate")
+        if err:
+            self.pcap_info.config(text=f"ошибка: {err}")
+            messagebox.showerror("netwatch", err)
+            return
+        total_bytes = sum(r.length for r in infos)
+        hidden_n = sum(1 for r in infos if r.hidden)
+        sni_n = sum(1 for r in infos if r.sni)
+        self.pcap_info.config(
+            text=f"{len(infos)} пакетов · {human_size(total_bytes)} · "
+                 f"скрытых {hidden_n} · sni {sni_n}")
+        self.pcap_tree.delete(*self.pcap_tree.get_children())
+        for r in infos[:5000]:
+            self.pcap_tree.insert("", "end", values=(
+                r.time_str, r.src, r.dst, r.proto, r.dport or "—",
+                r.length, r.sni or "—",
+                (r.info or "") + ((" | " + "; ".join(r.hidden))
+                                  if r.hidden else "")))
+        self._refresh_pcap_list()
+
     # ---------------------------------------------------------- статистика
 
     def _build_stats_tab(self):
@@ -1055,6 +1466,10 @@ class NetWatch(tk.Tk):
         self.chart_talk.grid(row=0, column=0, sticky="nsew", padx=(0, 3))
         self.chart_proto = DonutChart(row, "Протоколы")
         self.chart_proto.grid(row=0, column=1, sticky="nsew", padx=(3, 0))
+
+        self.chart_heat = HeatmapChart(
+            f, "Кто шумит в какой час (байт за час, лог-шкала)")
+        self.chart_heat.pack(fill="x", padx=6, pady=(0, 6))
         return f
 
     def _refresh_stats(self):
@@ -1069,6 +1484,10 @@ class NetWatch(tk.Tk):
         self.chart_ts.set_series(s.series)
         self.chart_talk.set_data(s.top_talkers(10))
         self.chart_proto.set_data(s.proto_split())
+        # heatmap: топ-10 хостов по сумме за сутки (массивы 24ч как есть)
+        totals = sorted(((h, v) for h, v in self.hourly.items() if sum(v) > 0),
+                        key=lambda kv: sum(kv[1]), reverse=True)[:10]
+        self.chart_heat.set_data(totals)
 
     # ================================================================ статус-бар
 
@@ -1090,12 +1509,19 @@ class NetWatch(tk.Tk):
         if self.capturing and self.current_iface:
             bits.insert(0, f" iface: {self.current_iface.get('label', '')}")
             bits.insert(1, "захват ВКЛ" if not self.paused else "ПАУЗА")
+        if self.recorder.active:
+            bits.append(f"⏺ {human_size(self.recorder.bytes_written)}")
         self.status.config(text="   |   ".join(bits))
         mitm = ""
         if self.interceptor and self.interceptor.running:
             st = self.interceptor.status()
             mitm = (f"   |   🎯 перехват {st['target']}: "
                     f"↑{human_size(st['fwd_in'])} ↓{human_size(st['fwd_out'])}")
+        arp_ind, arp_msg = self.arp_watcher.status()
+        if arp_ind == "crit":
+            mitm += f"   |   ⚓ {arp_msg[:90]}"
+        elif arp_ind == "warn":
+            mitm += f"   |   ⚓ {arp_msg[:90]}"
         self.status_right.config(text=mitm)
         self.hidden_badge.config(text=f"скрытых: {self.stats.hidden_pkts}")
 
@@ -1109,6 +1535,16 @@ class NetWatch(tk.Tk):
 
         if self._tab_visible(self.tab_stats):
             self._refresh_stats()
+        if time.time() - self._last_new_refresh > 2.0:
+            self._last_new_refresh = time.time()
+            if self._tab_visible(self.tab_map):
+                self._refresh_map()
+            if self._tab_visible(self.tab_analytics):
+                self._refresh_analytics()
+            if self._tab_visible(self.tab_ioc):
+                self._refresh_ioc()
+            if self._tab_visible(self.tab_arp):
+                self._refresh_arp()
         if self._tab_visible(self.tab_conn) and \
                 time.time() - self._last_conn_refresh > 2.0:
             self._refresh_connections()
@@ -1163,6 +1599,9 @@ class NetWatch(tk.Tk):
         gw_ip, _ = find_gateway(iface["ip"], iface["name"])
         if gw_ip:
             self.devices.set_gateway(gw_ip, self.devices.gw_mac)
+            self.arp_watcher.gateway_ip = gw_ip
+            if self.devices.gw_mac:
+                self.arp_watcher.gateway_mac = self.devices.gw_mac.lower()
 
         try:
             self.sniffer = start_sniffer(iface["name"], self.on_packet,
@@ -1188,6 +1627,8 @@ class NetWatch(tk.Tk):
                 mac = resolve_mac(iface["name"], gw_ip)
                 if mac:
                     self.devices.set_gateway(gw_ip, mac)
+                    self.arp_watcher.gateway_ip = gw_ip
+                    self.arp_watcher.gateway_mac = mac.lower()
             threading.Thread(target=gw_worker, daemon=True).start()
 
     def _verify_sniffer(self):
@@ -1227,12 +1668,22 @@ class NetWatch(tk.Tk):
         if rec is None:
             return
 
+        # ротационная запись на диск (если включена)
+        if self.recorder.active:
+            try:
+                self.recorder.write(pkt)
+            except Exception:
+                pass
+
         # DNS-кэш из прослушанных ответов
         if rec.dns_query and rec.dns_answers:
-            self.dns_cache.observe(rec.dns_query.split(" ", 1)[0],
-                                   rec.dns_answers, rec.remote)
+            q = rec.dns_query.split(" ", 1)[0]
+            self.dns_cache.observe(q, rec.dns_answers, rec.remote)
+            for a in rec.dns_answers:
+                if a and a.replace(".", "").isdigit():
+                    self.chain_cache.add(q, a, rec.ts)
 
-        # ARP -> таблица устройств (MAC)
+        # ARP -> таблица устройств (MAC) + сторож спуфинга
         if rec.proto == "ARP" and rec.raw is not None:
             try:
                 from scapy.all import ARP as _ARP
@@ -1241,8 +1692,55 @@ class NetWatch(tk.Tk):
                     self.devices.observe_arp(a.psrc, a.hwsrc, rec.ts)
                     if int(a.op) == 2:
                         self.devices.observe_arp(a.pdst, a.hwdst, rec.ts)
+                    self.arp_watcher.observe(
+                        a.hwsrc, a.psrc, a.pdst,
+                        "who-has" if int(a.op) == 1 else "is-at", rec.ts)
             except Exception:
                 pass
+
+        # IOC-сверка с фидами abuse.ch
+        if rec.remote:
+            self._ioc_check(rec.remote, rec)
+        if rec.sni:
+            self._ioc_check_host(rec.sni, rec)
+
+        # JA3-отпечаток ClientHello
+        if rec.proto == "TCP" and rec.raw is not None:
+            try:
+                from scapy.layers.inet import TCP as _TCP
+                if rec.raw.haslayer(_TCP):
+                    pl = bytes(rec.raw[_TCP].payload)
+                    if len(pl) > 6 and pl[0] == 0x16:
+                        h = ja3mod.ja3_client(pl)
+                        if h:
+                            self.ja3_counts[h] = \
+                                self.ja3_counts.get(h, 0) + 1
+                            try:
+                                rec.ja3 = h
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+
+        # SNI-счётчик + цепочка DNS -> IP
+        if rec.sni:
+            self.sni_counts[rec.sni] = self.sni_counts.get(rec.sni, 0) + 1
+            self.sni_ip.setdefault(rec.sni, rec.remote or rec.dst)
+
+        # heatmap: байты по часам суток на хост
+        host = rec.remote or (rec.dst if rec.direction == "in" else "")
+        if host and not host.startswith("127."):
+            arr = self.hourly.get(host)
+            if arr is None:
+                if len(self.hourly) > 400:
+                    # вытесняем самых тихих
+                    dead = sorted(self.hourly.items(),
+                                  key=lambda kv: sum(kv[1]))[:50]
+                    for k, _v in dead:
+                        self.hourly.pop(k, None)
+                arr = [0] * 24
+                self.hourly[host] = arr
+            arr[datetime.fromtimestamp(rec.ts).hour % 24] += rec.length
 
         # имя и гео — в фон, синхронно только из кэша
         self.dns_cache.resolve(rec.remote)
@@ -1272,6 +1770,230 @@ class NetWatch(tk.Tk):
         try:
             self.q.put_nowait(rec)
         except queue.Full:
+            pass
+
+    # ---------------------------------------------------------- IOC-сверка
+
+    def _ioc_track(self, key: str, feeds, rec, host: str = "") -> None:
+        ic = self.ioc_counts.get(key)
+        if ic is None:
+            ic = {"n": 0, "feeds": set(), "host": "", "last": 0.0}
+            self.ioc_counts[key] = ic
+        ic["n"] += 1
+        ic["feeds"].update(feeds)
+        ic["last"] = rec.ts
+        if host and not ic["host"]:
+            ic["host"] = host
+
+    def _ioc_check(self, ip: str, rec) -> None:
+        hits = self.ioc_db.lookup_ip(ip)
+        if not hits:
+            return
+        self._ioc_track(ip, hits, rec,
+                        self.dns_cache.resolve(ip) or "")
+        if not any(h.startswith("IOC:") for h in rec.hidden):
+            rec.hidden.append("IOC: " + ",".join(sorted(hits)))
+
+    def _ioc_check_host(self, host: str, rec) -> None:
+        hits = self.ioc_db.lookup_host(host)
+        if not hits:
+            return
+        if rec.remote:
+            self._ioc_track(rec.remote, hits, rec, host)
+        elif rec.dst:
+            self._ioc_track(rec.dst, hits, rec, host)
+        if not any(h.startswith("IOC-домен") for h in rec.hidden):
+            rec.hidden.append(f"IOC-домен: {host} ({','.join(sorted(hits))})")
+
+    # ================================================================ запись и отчёты
+
+    def toggle_recording(self):
+        if self.recorder.active:
+            self.recorder.stop()
+            self.rec_btn.config(text="⏺ запись", bg="#4d1f4d")
+            self.status.config(
+                text=f"запись остановлена: {os.path.basename(self.recorder.path)}"
+                     f" ({human_size(self.recorder.bytes_written)})")
+            self._refresh_pcap_list()
+        else:
+            path = self.recorder.start()
+            self.rec_btn.config(text="⏹ стоп-запись", bg="#4d1f1f")
+            self.status.config(
+                text=f"⏺ запись с ротацией 100 МБ: {os.path.basename(path)}")
+            self._refresh_pcap_list()
+
+    def _report_dict(self) -> dict:
+        now = time.time()
+        s = self.stats
+        started = now - s.uptime()
+
+        top = sorted(self.connections.items(),
+                     key=lambda kv: kv[1]["bytes"], reverse=True)[:15]
+        top_talkers = [(ip, self.dns_cache.resolve(ip) or "—",
+                        c["bytes"], c["pkts"]) for ip, c in top]
+
+        hidden_rows = []
+        for r in self.records:
+            for h in r.hidden:
+                sev = "crit" if h.startswith("IOC") else "warn"
+                hidden_rows.append((sev, h, r.src, r.dst, r.ts))
+        hidden_rows = hidden_rows[-120:]
+
+        ioc_hits = [(ip, sorted(ic["feeds"]), ic.get("host") or "—", ic["n"])
+                    for ip, ic in sorted(self.ioc_counts.items(),
+                                         key=lambda kv: kv[1]["n"],
+                                         reverse=True)]
+
+        sni_top = sorted(self.sni_counts.items(),
+                         key=lambda kv: kv[1], reverse=True)[:40]
+        chains = []
+        for sni, n in sni_top:
+            ip = self.sni_ip.get(sni, "")
+            dns = self.chain_cache.resolve(ip) if ip else None
+            chains.append((dns or "—", ip or "—", sni, n))
+
+        ja3_top = [(h, "—", n) for h, n in sorted(
+            self.ja3_counts.items(), key=lambda kv: kv[1], reverse=True)[:40]]
+
+        new_devices = [(d.ip, d.mac, d.vendor or "—", d.first_seen)
+                       for d in self.devices.rows()
+                       if d.kind != "self" and d.first_seen
+                       and now - d.first_seen < 3600]
+
+        arpa_events = [(e.severity, e.kind, e.message, e.ts)
+                       for e in self.arp_watcher.recent(80)]
+
+        rx = sum(v[0] for v in s.ip_bytes.values())
+        tx = sum(v[1] for v in s.ip_bytes.values())
+        peak_pps = max((b[3] for b in s.series), default=0)
+        peak_bps = max((b[1] + b[2] for b in s.series), default=0)
+
+        range_label = ("последние " + _fmt_dur(s.uptime())) if s.uptime() < 86400 \
+            else "текущая сессия"
+        return {
+            "generated": now,
+            "started": started,
+            "duration": s.uptime(),
+            "range_label": range_label,
+            "source": (self.current_iface.get("label", "live")
+                       if self.current_iface else "live"),
+            "totals": {"packets": s.total_pkts, "bytes": s.total_bytes,
+                       "rx": rx, "tx": tx,
+                       "peak_pps": peak_pps, "peak_bps": peak_bps},
+            "top_talkers": top_talkers,
+            "protocols": s.proto_split(),
+            "hidden": hidden_rows,
+            "ioc_hits": ioc_hits,
+            "chains": chains,
+            "sni_top": sni_top,
+            "ja3_top": ja3_top,
+            "new_devices": new_devices,
+            "arpa_events": arpa_events,
+        }
+
+    def export_report_html(self):
+        if not self.records:
+            messagebox.showinfo("netwatch", "Пакетов пока нет — включи захват")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Отчёт HTML", defaultextension=".html",
+            filetypes=[("HTML", "*.html"), ("все", "*.*")])
+        if not path:
+            return
+        try:
+            reportmod.save_html(self._report_dict(), path)
+            self.status.config(text=f"отчёт сохранён: {path}")
+            try:
+                os.startfile(path)
+            except Exception:
+                pass
+        except Exception as e:
+            messagebox.showerror("netwatch", f"Ошибка отчёта: {e}")
+
+    def export_report_pdf(self):
+        """Страница-сводка на Canvas -> PostScript -> Ghostscript -> PDF."""
+        if not self.records:
+            messagebox.showinfo("netwatch", "Пакетов пока нет — включи захват")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Отчёт PDF", defaultextension=".pdf",
+            filetypes=[("PDF", "*.pdf"), ("все", "*.*")])
+        if not path:
+            return
+        rep = self._report_dict()
+
+        page = tk.Canvas(width=860, height=1120, bg="#0d0f13",
+                         highlightthickness=0)
+        y = 36
+
+        def line(text, size=11, color="#9ba1ab", gap=18, bold=False):
+            nonlocal y
+            page.create_text(40, y, anchor="w", text=text,
+                             fill=color,
+                             font=("Consolas", size, "bold" if bold else "normal"))
+            y += gap
+
+        t = rep["totals"]
+        line(f"netwatch — отчёт за {rep['range_label']}", 18, "#e6e9ef", 26, True)
+        line(f"источник: {rep['source']} · сформирован "
+             f"{datetime.fromtimestamp(rep['generated']):%Y-%m-%d %H:%M:%S}",
+             10, "#565c66", 24)
+        line(f"пакетов {t['packets']:,} · байт {human_size(t['bytes'])} · "
+             f"RX {human_size(t['rx'])} · TX {human_size(t['tx'])} · "
+             f"пик {t['peak_pps']} п/с".replace(",", " "),
+             12, "#4fc3f7", 26, True)
+
+        def section(title):
+            nonlocal y
+            y += 10
+            line(title.upper(), 11, "#4fc3f7", 20, True)
+
+        if rep["top_talkers"]:
+            section("топ говоруны")
+            for ip, name, b, n in rep["top_talkers"]:
+                line(f"  {ip:<16} {name[:28]:<28} {human_size(b):>10}  {n} пак",
+                     10)
+                y += 2
+        if rep["protocols"]:
+            section("протоколы")
+            total = sum(v for _, v in rep["protocols"]) or 1
+            for p, n in rep["protocols"]:
+                line(f"  {p:<10} {n:>8} пак  {100.0*n/total:5.1f}%", 10)
+        if rep["hidden"]:
+            section("скрытый / подозрительный трафик")
+            for sev, msg, src, dst, ts in rep["hidden"][-25:]:
+                col = "#ff5252" if sev == "crit" else "#ffb74d"
+                line(f"  [{sev.upper():4}] {msg[:95]}", 10, col)
+                line(f"          {src} → {dst}  "
+                     f"{datetime.fromtimestamp(ts):%H:%M:%S}", 9, "#565c66")
+                y += 2
+        if rep["ioc_hits"]:
+            section("ioc-совпадения")
+            for ip, feeds, host, n in rep["ioc_hits"][:25]:
+                line(f"  {ip:<16} {','.join(feeds):<24} {host[:30]:<30} {n}",
+                     10, "#ff5252")
+        if rep["chains"]:
+            section("цепочки dns → ip → sni")
+            for d, ip, sni, n in rep["chains"][:25]:
+                line(f"  {d[:34]:<34} {ip:<16} {sni[:34]:<34} {n}", 9)
+        if rep["arpa_events"]:
+            section("arp-защита")
+            for sev, kind, msg, ts in rep["arpa_events"][-15:]:
+                col = "#ff5252" if sev == "crit" else \
+                      ("#ffb74d" if sev == "warn" else "#4fc3f7")
+                line(f"  [{sev.upper():4}] {datetime.fromtimestamp(ts):%H:%M:%S}"
+                     f"  {msg[:90]}", 9, col)
+
+        page.update()
+        ok, msg = reportmod.widget_to_pdf(page, path)
+        page.destroy()
+        if not ok:
+            messagebox.showerror("netwatch", f"PDF не собрался:\n{msg}")
+            return
+        self.status.config(text=f"PDF сохранён: {msg}")
+        try:
+            os.startfile(msg)
+        except Exception:
             pass
 
     # ================================================================ экспорт
@@ -1367,6 +2089,14 @@ class NetWatch(tk.Tk):
         try:
             self.dns_cache.stop()
             self.geo.stop()
+        except Exception:
+            pass
+        try:
+            self.recorder.stop()
+        except Exception:
+            pass
+        try:
+            self.ioc_db.stop()
         except Exception:
             pass
         self.destroy()

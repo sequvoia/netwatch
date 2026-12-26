@@ -6,3 +6,5 @@ oui_cache.txt
 *.csv
 *.egg-info/
 .venv/
+captures/
+ioc_cache/
