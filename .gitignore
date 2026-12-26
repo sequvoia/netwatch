@@ -1,0 +1,8 @@
+﻿__pycache__/
+*.pyc
+geo_cache.json
+oui_cache.txt
+*.pcap
+*.csv
+*.egg-info/
+.venv/
