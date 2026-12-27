@@ -8,3 +8,4 @@ oui_cache.txt
 .venv/
 captures/
 ioc_cache/
+alerts_config.json

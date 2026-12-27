@@ -50,6 +50,8 @@ import ja3 as ja3mod
 from arpwatch import ArpWatcher
 from pcap import PcapRecorder, read_pcap
 import report as reportmod
+from services import ServiceDirectory
+from alerts import AlertManager
 
 import psutil
 
@@ -142,6 +144,12 @@ class NetWatch(tk.Tk):
         self._last_new_refresh = 0.0
         self.night_var = tk.BooleanVar(value=False)
 
+        # --- картa имён и алерты
+        self.services = ServiceDirectory()
+        self.alerts = AlertManager()
+        self._known_devs: set = set()
+        self._devs_seeded = False
+
         self._port_proc: dict = {}
         self._port_proc_map: dict = {}
         self._proc_thread: threading.Thread = None
@@ -162,6 +170,14 @@ class NetWatch(tk.Tk):
         self._build_notebook()
         self._build_statusbar()
         self._refresh_interfaces(select=args.iface)
+
+        # карта имён — свой лёгкий сниффер сразу, даже без основного захвата
+        try:
+            di = default_iface()
+            if di and di.get("name"):
+                self.services.start(di["name"])
+        except Exception:
+            pass
         if args.bpf:
             self.bpf_var.set(args.bpf)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -245,6 +261,132 @@ class NetWatch(tk.Tk):
         except Exception:
             pass
 
+    # ================================================================ настройки
+
+    def open_settings(self):
+        """Алерты: webhook вкл/выкл, URL, звук, громкость, типы событий."""
+        win = getattr(self, "_settings_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            win.focus_force()
+            return
+        win = tk.Toplevel(self)
+        win.title("Настройки — алерты")
+        win.geometry("560x520")
+        win.configure(bg=BG)
+        win.transient(self)
+        self._settings_win = win
+        al = self.alerts
+
+        box = tk.Frame(win, bg=BG, padx=16, pady=12)
+        box.pack(fill="both", expand=True)
+
+        # ---------------- webhook
+        wh_frame = tk.LabelFrame(box, text=" Webhook ", bg=BG2, fg=TEXT,
+                                 padx=10, pady=8)
+        wh_frame.pack(fill="x", pady=(0, 10))
+        wh_on = tk.BooleanVar(value=bool(al.cfg["webhook_enabled"]))
+        ttk.Checkbutton(wh_frame, text="Отправлять алерты в чат",
+                        variable=wh_on).pack(anchor="w")
+        row = tk.Frame(wh_frame, bg=BG2)
+        row.pack(fill="x", pady=(6, 0))
+        tk.Label(row, text="URL:", bg=BG2, fg=DIM).pack(side="left")
+        wh_url = tk.StringVar(value=al.cfg["webhook_url"])
+        tk.Entry(row, textvariable=wh_url, width=52, bg=BG, fg=TEXT,
+                 insertbackground=TEXT, relief="flat",
+                 highlightthickness=1, highlightbackground=GRID
+                 ).pack(side="left", padx=6, ipady=3, fill="x", expand=True)
+        test_lbl = tk.Label(wh_frame, text="", bg=BG2, fg=OK)
+
+        def do_test():
+            al.cfg["webhook_url"] = wh_url.get().strip()
+            test_lbl.config(text="отправляю...", fg=DIM)
+            def work():
+                res = al.test()
+                self.after(0, lambda: test_lbl.config(
+                    text=res, fg=OK if "ошиб" not in res else WARN))
+            threading.Thread(target=work, daemon=True).start()
+
+        tk.Button(row, text="Тест", command=do_test, bg=theme.P["btn"],
+                  fg=TEXT, activebackground=theme.P["btn_active"],
+                  relief="flat", padx=10).pack(side="left")
+        test_lbl.pack(anchor="w", pady=(4, 0))
+
+        # ---------------- звук
+        snd_frame = tk.LabelFrame(box, text=" Звук в приложении ", bg=BG2,
+                                  fg=TEXT, padx=10, pady=8)
+        snd_frame.pack(fill="x", pady=(0, 10))
+        snd_on = tk.BooleanVar(value=bool(al.cfg["sound_enabled"]))
+        ttk.Checkbutton(snd_frame, text="Щёлкать при алерте",
+                        variable=snd_on).pack(anchor="w")
+        vol_row = tk.Frame(snd_frame, bg=BG2)
+        vol_row.pack(fill="x", pady=(6, 0))
+        tk.Label(vol_row, text="Громкость:", bg=BG2, fg=DIM).pack(side="left")
+        vol_val = tk.IntVar(value=int(al.cfg["volume"]))
+        vol_lbl = tk.Label(vol_row, text=f"{vol_val.get()}%",
+                           bg=BG2, fg=TEXT, width=5)
+
+        def vol_move(v):
+            vol_lbl.config(text=f"{int(float(v))}%")
+
+        vol_scale = tk.Scale(vol_row, from_=0, to=100,
+                             orient=tk.HORIZONTAL, length=300,
+                             variable=vol_val, showvalue=False,
+                             bg=BG2, fg=TEXT, troughcolor=BG,
+                             highlightthickness=0, command=vol_move)
+        vol_scale.pack(side="left", padx=8, fill="x", expand=True)
+        vol_lbl.pack(side="left")
+
+        def vol_preview(_e=None):
+            if snd_on.get():
+                al.preview(vol_val.get())
+        vol_scale.bind("<ButtonRelease-1>", vol_preview)
+
+        tk.Button(snd_frame, text="♪ Проверить", command=lambda:
+                  al.preview(vol_val.get()),
+                  bg=theme.P["btn"], fg=TEXT,
+                  activebackground=theme.P["btn_active"],
+                  relief="flat", padx=10).pack(anchor="w", pady=(6, 0))
+
+        # ---------------- события
+        ev_frame = tk.LabelFrame(box, text=" О чём сообщать ", bg=BG2,
+                                 fg=TEXT, padx=10, pady=8)
+        ev_frame.pack(fill="x", pady=(0, 12))
+        ev_vars = {}
+        ev_rows = (
+            ("new_device", "Новое устройство в сети"),
+            ("ioc", "Совпадение с IOC-фидами"),
+            ("arp", "ARP-атака / смена MAC шлюза"),
+            ("hidden", "Скрытый/аномальный пакет"),
+        )
+        for key, title in ev_rows:
+            var = tk.BooleanVar(value=bool(al.cfg["events"].get(key, False)))
+            ev_vars[key] = var
+            ttk.Checkbutton(ev_frame, text=title,
+                            variable=var).pack(anchor="w", pady=1)
+
+        # ---------------- кнопки
+        btns = tk.Frame(box, bg=BG)
+        btns.pack(fill="x")
+
+        def save():
+            al.cfg["webhook_enabled"] = bool(wh_on.get())
+            al.cfg["webhook_url"] = wh_url.get().strip()
+            al.cfg["sound_enabled"] = bool(snd_on.get())
+            al.cfg["volume"] = int(vol_val.get())
+            for k, v in ev_vars.items():
+                al.cfg["events"][k] = bool(v.get())
+            al.save()
+            self.status.config(text="настройки алертов сохранены")
+            win.destroy()
+
+        tk.Button(btns, text="Сохранить", command=save,
+                  bg=theme.P["btn_go"], fg=TEXT, relief="flat",
+                  padx=16, pady=5).pack(side="right", padx=(8, 0))
+        tk.Button(btns, text="Отмена", command=win.destroy,
+                  bg=theme.P["btn"], fg=TEXT, relief="flat",
+                  padx=16, pady=5).pack(side="right")
+
     def _btn(self, parent, text, cmd, color="#2a2f3a", **kw):
         return tk.Button(parent, text=text, command=cmd, bg=color, fg=TEXT,
                          activebackground="#333a49", activeforeground="#ffffff",
@@ -283,6 +425,11 @@ class NetWatch(tk.Tk):
                                variable=self.night_var,
                                command=self.toggle_theme)
         mb.add_cascade(label="Вид", menu=m_view)
+
+        m_set = tk.Menu(mb, tearoff=0, bg=BG2, fg=TEXT,
+                        activebackground="#2f6fb0", activeforeground="#fff")
+        m_set.add_command(label="Алерты и webhook...", command=self.open_settings)
+        mb.add_cascade(label="Настройки", menu=m_set)
 
         m_net = tk.Menu(mb, tearoff=0, bg=BG2, fg=TEXT,
                         activebackground="#2f6fb0", activeforeground="#fff")
@@ -445,6 +592,7 @@ class NetWatch(tk.Tk):
         self.tab_live = self._build_live_tab()
         self.tab_conn = self._build_conn_tab()
         self.tab_map = self._build_map_tab()
+        self.tab_svc = self._build_services_tab()
         self.tab_dev = self._build_dev_tab()
         self.tab_local = self._build_local_tab()
         self.tab_hidden = self._build_hidden_tab()
@@ -457,6 +605,7 @@ class NetWatch(tk.Tk):
         self.nb.add(self.tab_live, text="  📡 Живой поток  ")
         self.nb.add(self.tab_conn, text="  🔗 Соединения  ")
         self.nb.add(self.tab_map, text="  🗺 Карта  ")
+        self.nb.add(self.tab_svc, text="  🏷 Имена  ")
         self.nb.add(self.tab_dev, text="  📶 Устройства wifi  ")
         self.nb.add(self.tab_local, text="  🖥 Локалхост  ")
         self.nb.add(self.tab_hidden, text="  🔍 Скрытые пакеты  ")
@@ -1149,6 +1298,51 @@ class NetWatch(tk.Tk):
         self.search_var.set(node_id)
         self.nb.select(self.tab_live)
 
+    # ---------------------------------------------------------- имена (mDNS)
+
+    def _build_services_tab(self):
+        f = tk.Frame(self.nb, bg=BG)
+        bar = tk.Frame(f, bg=BG)
+        bar.pack(fill="x", padx=6, pady=(6, 0))
+        self._btn(bar, "⟳ Очистить",
+                  lambda: self.services._d.clear()).pack(side="left")
+        self.svc_status = self._lbl(
+            bar, "mDNS/Bonjour · SSDP/UPnP · NetBIOS — имена принтеров, "
+                 "ТВ, колонок без DNS",
+            bg=BG, fg=DIM)
+        self.svc_status.pack(side="right")
+
+        cols = ("ip", "name", "services", "mac", "source", "last")
+        widths = (150, 260, 300, 150, 110, 96)
+        wrap, self.svc_tree = self._make_tree(f, cols, widths, height=20)
+        wrap.pack(fill="both", expand=True, padx=6, pady=6)
+        self.svc_tree.bind("<Double-1>", self._svc_double)
+        return f
+
+    def _svc_double(self, _event):
+        sel = self.svc_tree.selection()
+        if not sel:
+            return
+        vals = self.svc_tree.item(sel[0], "values")
+        if vals:
+            self.search_var.set(vals[0])
+            self.nb.select(self.tab_live)
+
+    def _refresh_services(self):
+        rows = self.services.rows()
+        self.svc_status.config(text=self.services.stats())
+        if len(self.svc_tree.get_children()) == len(rows):
+            return
+        self.svc_tree.delete(*self.svc_tree.get_children())
+        for r in rows:
+            self.svc_tree.insert("", "end", values=(
+                r.ip,
+                r.friendly or r.hostname or "—",
+                ", ".join(sorted(r.services)) or "—",
+                r.mac or "—",
+                "+".join(sorted(r.sources)),
+                datetime.fromtimestamp(r.last_seen).strftime("%H:%M:%S")))
+
     def _refresh_map(self):
         now = time.time()
         top = sorted(self.connections.items(),
@@ -1163,7 +1357,8 @@ class NetWatch(tk.Tk):
                 kind = "ioc"
             elif now - c["first"] < 60:
                 kind = "new"
-            name = self.dns_cache.resolve(ip) or ip
+            name = (self.dns_cache.resolve(ip)
+                    or self.services.resolve(ip) or ip)
             nodes.append({"id": ip, "label": name, "bytes": c["bytes"],
                           "kind": kind, "first": c["first"]})
             edges.append((ip, c["bytes"], "ioc" if kind == "ioc" else "normal"))
@@ -1511,6 +1706,9 @@ class NetWatch(tk.Tk):
             bits.insert(1, "захват ВКЛ" if not self.paused else "ПАУЗА")
         if self.recorder.active:
             bits.append(f"⏺ {human_size(self.recorder.bytes_written)}")
+        svc_n = self.services.count()
+        if svc_n:
+            bits.append(f"служб: {svc_n}")
         self.status.config(text="   |   ".join(bits))
         mitm = ""
         if self.interceptor and self.interceptor.running:
@@ -1539,12 +1737,34 @@ class NetWatch(tk.Tk):
             self._last_new_refresh = time.time()
             if self._tab_visible(self.tab_map):
                 self._refresh_map()
+            if self._tab_visible(self.tab_svc):
+                self._refresh_services()
             if self._tab_visible(self.tab_analytics):
                 self._refresh_analytics()
             if self._tab_visible(self.tab_ioc):
                 self._refresh_ioc()
             if self._tab_visible(self.tab_arp):
                 self._refresh_arp()
+        # новые устройства: первая порция — без алертов (иначе шквал
+        # при старте/скане), дальше — пачкой с кулдауном
+        cur_devs = {d.ip for d in self.devices.rows()
+                    if d.kind != "self" and d.ip}
+        if not self._devs_seeded:
+            self._devs_seeded = True
+            self._known_devs = cur_devs
+        else:
+            new = cur_devs - self._known_devs
+            if new:
+                names = []
+                for ip in sorted(new)[:6]:
+                    row = next((d for d in self.devices.rows()
+                                if d.ip == ip), None)
+                    nm = (row.vendor or row.hostname) if row else ""
+                    names.append(f"{ip} ({nm})" if nm else ip)
+                self.alerts.notify(
+                    "new_device",
+                    f"{len(new)} шт: " + ", ".join(names))
+                self._known_devs |= new
         if self._tab_visible(self.tab_conn) and \
                 time.time() - self._last_conn_refresh > 2.0:
             self._refresh_connections()
@@ -1588,6 +1808,11 @@ class NetWatch(tk.Tk):
         set_promisc(iface["name"], True)
         self.current_iface = iface
         self.is_loopback_iface = iface["kind"] == "loopback"
+        # карта имён — на тот же интерфейс
+        try:
+            self.services.start(iface["name"])
+        except Exception:
+            pass
         self.local_ips = {"127.0.0.1", "::1", "localhost"}
         if iface["ip"] and iface["ip"] not in ("0.0.0.0", "-"):
             self.local_ips.add(iface["ip"])
@@ -1692,15 +1917,31 @@ class NetWatch(tk.Tk):
                     self.devices.observe_arp(a.psrc, a.hwsrc, rec.ts)
                     if int(a.op) == 2:
                         self.devices.observe_arp(a.pdst, a.hwdst, rec.ts)
-                    self.arp_watcher.observe(
+                    ev = self.arp_watcher.observe(
                         a.hwsrc, a.psrc, a.pdst,
                         "who-has" if int(a.op) == 1 else "is-at", rec.ts)
+                    if ev and ev.severity == "crit":
+                        self.alerts.notify("arp", ev.message)
+            except Exception:
+                pass
+
+        # карта имён: mDNS/SSDP/NBNS из основного потока
+        # (собственный сниффер службы уже слушает, тут дедуп по IP)
+        if rec.proto == "UDP" and rec.raw is not None:
+            try:
+                self.services.feed(rec.raw, rec.ts)
             except Exception:
                 pass
 
         # IOC-сверка с фидами abuse.ch
         if rec.remote:
+            first = rec.remote not in self.ioc_counts
             self._ioc_check(rec.remote, rec)
+            if first and rec.remote in self.ioc_counts:
+                ic = self.ioc_counts[rec.remote]
+                self.alerts.notify(
+                    "ioc", f"{rec.remote} [{','.join(sorted(ic['feeds']))}]"
+                           + (f" {ic['host']}" if ic.get("host") else ""))
         if rec.sni:
             self._ioc_check_host(rec.sni, rec)
 
@@ -1745,6 +1986,10 @@ class NetWatch(tk.Tk):
         # имя и гео — в фон, синхронно только из кэша
         self.dns_cache.resolve(rec.remote)
         self.geo.resolve(rec.remote)
+
+        if rec.hidden:
+            self.alerts.notify(
+                "hidden", f"{rec.hidden[0]} ({rec.src} → {rec.dst})")
 
         self.stats.add(rec)
         self.devices.observe_record(rec)
@@ -2097,6 +2342,14 @@ class NetWatch(tk.Tk):
             pass
         try:
             self.ioc_db.stop()
+        except Exception:
+            pass
+        try:
+            self.services.stop()
+        except Exception:
+            pass
+        try:
+            self.alerts.save()
         except Exception:
             pass
         self.destroy()
